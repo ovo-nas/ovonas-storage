@@ -17,7 +17,9 @@ use chrono::{DateTime, Utc};
 pub mod plan;
 
 pub use ovonas_common::ids::PoolId;
-pub use plan::{CreatePoolPlan, DestroyPoolPlan, ImportPoolPlan, UnmountPlan, WipePlan};
+pub use plan::{
+    CreatePoolPlan, DestroyPoolPlan, ImportPoolPlan, MountPlan, ScrubPlan, UnmountPlan, WipePlan,
+};
 
 use crate::device::{StableDeviceId, StableIdKind};
 use crate::error::{Error, Result};

@@ -190,11 +190,16 @@ pub fn validate_device_argument(device: &str) -> Result<&str> {
 /// 是否是不稳定命名（`/dev/sdX` 等）。仅用于提示，**不**作为授权依据（§21.3）。
 #[must_use]
 pub fn is_unstable_device_path(device: &str) -> bool {
-    // 只对 /dev 下的内核名做判断；by-id 链接名（例如 `nvme-eui...`）不是内核名。
+    // 只对 `/dev/<name>` 这种**直接内核名**做判断；`/dev/disk/by-id/nvme-...`、
+    // `/dev/mapper/...` 是稳定链接目录，其中 `nvme-` / `dm-` 前缀不是内核名。
     if !device.starts_with("/dev/") {
         return false;
     }
-    let name = device.rsplit('/').next().unwrap_or_default();
+    let rest = &device["/dev/".len()..];
+    if rest.contains('/') {
+        return false;
+    }
+    let name = rest;
     if name.starts_with("nvme")
         || name.starts_with("mmcblk")
         || name.starts_with("dm-")
@@ -422,8 +427,18 @@ mod tests {
     #[test]
     fn unstable_path_detection_only_warns() {
         assert!(is_unstable_device_path("/dev/sda"));
+        assert!(is_unstable_device_path("/dev/sdb1"));
         assert!(is_unstable_device_path("/dev/nvme0n1"));
+        assert!(is_unstable_device_path("/dev/dm-0"));
         assert!(!is_unstable_device_path("/dev/disk/by-id/ata-demo"));
+        // by-id 里的 `nvme-` / `scsi-` 前缀不是内核名（否则 NVMe 盘无法作为授权目标）。
+        assert!(!is_unstable_device_path(
+            "/dev/disk/by-id/nvme-Samsung_SSD_990_PRO_2TB_S7KHNJ0W512345"
+        ));
+        assert!(!is_unstable_device_path(
+            "/dev/disk/by-id/nvme-eui.0025384b71b0d1f4"
+        ));
+        assert!(!is_unstable_device_path("/dev/mapper/vg-root"));
     }
 
     #[test]

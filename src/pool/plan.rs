@@ -237,6 +237,65 @@ impl ImportPoolPlan {
     }
 }
 
+/// 挂载一个已登记的存储池（不创建、不修改文件系统）。
+///
+/// 挂载源固定为 `UUID=<fs_uuid>`，因此改名/换盘序都不影响；挂载点必须显式给出。
+/// 授权目标由调用方决定（`ovonas_common::rpc::storage_pool_record_target(fs_uuid)`），
+/// 这里只提供计划与规范化 JSON，避免 Core / Helper 各自拼一份。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MountPlan {
+    pub fs_uuid: String,
+    pub filesystem: FilesystemKind,
+    pub mount_path: PathBuf,
+    pub steps: Vec<CommandSpec>,
+    pub plan_json: Value,
+}
+
+impl MountPlan {
+    /// 构造挂载计划；不做任何设备访问。
+    pub fn new(
+        fs_uuid: impl Into<String>,
+        filesystem: FilesystemKind,
+        mount_path: impl Into<PathBuf>,
+    ) -> Result<Self> {
+        let fs_uuid = fs_uuid.into().trim().to_owned();
+        validate_fs_uuid(&fs_uuid)?;
+        let mount_path = mount_path.into();
+        let mount = mount_path.to_string_lossy().into_owned();
+        validate_mount_argument(&mount)?;
+
+        let source = format!("UUID={fs_uuid}");
+        let steps = vec![mount_command(
+            &source,
+            &mount,
+            filesystem,
+            &["noatime".to_owned()],
+        )?];
+
+        let mut fields = Map::new();
+        fields.insert("kind".to_owned(), json!("mount_pool"));
+        fields.insert("filesystem".to_owned(), json!(filesystem.as_str()));
+        fields.insert("fs_uuid".to_owned(), json!(fs_uuid));
+        fields.insert("mount_path".to_owned(), json!(mount));
+        let plan_json = build_plan_json(fields, &steps);
+
+        Ok(Self {
+            fs_uuid,
+            filesystem,
+            mount_path,
+            steps,
+            plan_json,
+        })
+    }
+
+    /// 本计划绑定的文件系统 UUID（授权目标由调用方用
+    /// `ovonas_common::rpc::storage_pool_record_target` 组装）。
+    #[must_use]
+    pub fn fs_uuid(&self) -> &str {
+        &self.fs_uuid
+    }
+}
+
 /// 销毁文件系统（卸载 + `wipefs`）；**不等于**删除 ovoNAS 管理记录。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DestroyPoolPlan {
@@ -253,34 +312,57 @@ pub struct DestroyPoolPlan {
 impl DestroyPoolPlan {
     /// 从池记录构造销毁计划。
     pub fn from_pool(pool: &Pool) -> Result<Self> {
-        validate_plan_name(&pool.name)?;
-        validate_stable_devices(&pool.members)?;
-        let mount = pool.mount_path.to_string_lossy().into_owned();
+        Self::from_parts(
+            pool.id,
+            &pool.name,
+            pool.filesystem,
+            &pool.fs_uuid,
+            &pool.members,
+            &pool.mount_path,
+        )
+    }
+
+    /// 从"已登记池"的字段构造销毁计划。
+    ///
+    /// Core 与 Helper 各自持有同一份池记录时都用它，`pool_id` 进入计划 JSON，
+    /// 这样两边的摘要必然一致（`pool_id` 不是随机生成的）。
+    pub fn from_parts(
+        pool_id: PoolId,
+        name: &str,
+        filesystem: FilesystemKind,
+        fs_uuid: &str,
+        members: &[StableDeviceId],
+        mount_path: &std::path::Path,
+    ) -> Result<Self> {
+        validate_plan_name(name)?;
+        validate_fs_uuid(fs_uuid)?;
+        validate_stable_devices(members)?;
+        let mount = mount_path.to_string_lossy().into_owned();
         validate_mount_argument(&mount)?;
 
         let mut steps = vec![umount_command(&mount, false, false)?];
-        for device in &pool.members {
+        for device in members {
             steps.push(crate::filesystem::wipe::wipefs(&device.as_path())?);
         }
 
-        let devices = stable_paths(&pool.members);
+        let devices = stable_paths(members);
         let mut fields = Map::new();
         fields.insert("kind".to_owned(), json!("destroy_pool"));
-        fields.insert("pool_id".to_owned(), json!(pool.id.to_string()));
-        fields.insert("name".to_owned(), json!(pool.name));
-        fields.insert("filesystem".to_owned(), json!(pool.filesystem.as_str()));
-        fields.insert("fs_uuid".to_owned(), json!(pool.fs_uuid));
+        fields.insert("pool_id".to_owned(), json!(pool_id.to_string()));
+        fields.insert("name".to_owned(), json!(name));
+        fields.insert("filesystem".to_owned(), json!(filesystem.as_str()));
+        fields.insert("fs_uuid".to_owned(), json!(fs_uuid));
         fields.insert("devices".to_owned(), json!(devices));
         fields.insert("mount_path".to_owned(), json!(mount));
         let plan_json = build_plan_json(fields, &steps);
 
         Ok(Self {
-            pool_id: Some(pool.id),
-            name: pool.name.clone(),
-            fs: pool.filesystem,
-            fs_uuid: pool.fs_uuid.clone(),
-            devices: pool.members.clone(),
-            mount_path: pool.mount_path.clone(),
+            pool_id: Some(pool_id),
+            name: name.to_owned(),
+            fs: filesystem,
+            fs_uuid: fs_uuid.to_owned(),
+            devices: members.to_vec(),
+            mount_path: mount_path.to_path_buf(),
             steps,
             plan_json,
         })
@@ -329,6 +411,31 @@ impl UnmountPlan {
         })
     }
 
+    /// 只按名称 + 挂载点构造卸载计划（`pool_id` 不进入计划）。
+    ///
+    /// Core 与 Helper 都用它：卸载的目标是挂载点，不需要池记录里的随机 id，
+    /// 因此两边独立构造也能得到同一份摘要。
+    pub fn from_mount(pool_name: &str, mount_path: impl Into<PathBuf>) -> Result<Self> {
+        validate_plan_name(pool_name)?;
+        let mount_path = mount_path.into();
+        let mount = mount_path.to_string_lossy().into_owned();
+        validate_mount_argument(&mount)?;
+        let steps = vec![umount_command(&mount, false, false)?];
+
+        let mut fields = Map::new();
+        fields.insert("kind".to_owned(), json!("unmount_pool"));
+        fields.insert("name".to_owned(), json!(pool_name));
+        fields.insert("mount_path".to_owned(), json!(mount));
+        let plan_json = build_plan_json(fields, &steps);
+
+        Ok(Self {
+            pool_name: pool_name.to_owned(),
+            mount_path,
+            steps,
+            plan_json,
+        })
+    }
+
     #[must_use]
     pub fn authorization_target(&self) -> String {
         self.mount_path.to_string_lossy().into_owned()
@@ -337,6 +444,52 @@ impl UnmountPlan {
     #[must_use]
     pub fn digest(&self, op: OperationKind) -> String {
         operation_digest(op, &self.authorization_target(), &self.plan_json)
+    }
+}
+
+/// Btrfs scrub：前台运行（`-B`），由 Task Manager 记录结果。
+///
+/// 只允许对**已挂载**的池执行；挂载点来自池记录，不接受任意路径。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScrubPlan {
+    pub fs_uuid: String,
+    pub mount_path: PathBuf,
+    pub steps: Vec<CommandSpec>,
+    pub plan_json: Value,
+}
+
+impl ScrubPlan {
+    /// 构造 scrub 计划：`btrfs scrub start -B <mount_point>`。
+    pub fn new(fs_uuid: impl Into<String>, mount_path: impl Into<PathBuf>) -> Result<Self> {
+        let fs_uuid = fs_uuid.into().trim().to_owned();
+        validate_fs_uuid(&fs_uuid)?;
+        let mount_path = mount_path.into();
+        let mount = mount_path.to_string_lossy().into_owned();
+        validate_mount_argument(&mount)?;
+        if mount == "/" {
+            return Err(Error::InvalidArgument(
+                "拒绝对 / 执行 scrub：请选择存储池的挂载点".to_owned(),
+            ));
+        }
+        let steps = vec![crate::filesystem::btrfs::scrub_start(&mount, false)?];
+
+        let mut fields = Map::new();
+        fields.insert("kind".to_owned(), json!("scrub"));
+        fields.insert("fs_uuid".to_owned(), json!(fs_uuid));
+        fields.insert("mount_path".to_owned(), json!(mount));
+        let plan_json = build_plan_json(fields, &steps);
+
+        Ok(Self {
+            fs_uuid,
+            mount_path,
+            steps,
+            plan_json,
+        })
+    }
+
+    #[must_use]
+    pub fn fs_uuid(&self) -> &str {
+        &self.fs_uuid
     }
 }
 
@@ -702,5 +855,133 @@ mod tests {
         assert!(validate_stable_devices(&[]).is_err());
         assert!(validate_stable_devices(&[id("a"), id("a")]).is_err());
         assert!(validate_stable_devices(&[StableDeviceId::by_id("ata/a")]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod registered_pool_plan_tests {
+    use super::*;
+    use crate::pool::PoolStatus;
+
+    fn id(name: &str) -> StableDeviceId {
+        StableDeviceId::by_id(format!("ata-{name}"))
+    }
+
+    #[test]
+    fn mount_plan_uses_uuid_source_and_validated_path() {
+        let plan = MountPlan::new(
+            "11111111-2222-3333-4444-555555555555",
+            FilesystemKind::Btrfs,
+            "/mnt/media",
+        )
+        .expect("mount plan");
+        assert_eq!(
+            plan.steps[0].to_display(),
+            "mount -t btrfs -o noatime UUID=11111111-2222-3333-4444-555555555555 /mnt/media"
+        );
+        assert_eq!(plan.plan_json["kind"], json!("mount_pool"));
+        assert_eq!(plan.fs_uuid(), "11111111-2222-3333-4444-555555555555");
+
+        // 挂载源不接受内核名以外的任意值：UUID 必须是合法 UUID。
+        assert!(MountPlan::new("not-a-uuid", FilesystemKind::Ext4, "/mnt/x").is_err());
+        // 拒绝挂载到 /。
+        assert!(
+            MountPlan::new(
+                "11111111-2222-3333-4444-555555555555",
+                FilesystemKind::Ext4,
+                "/"
+            )
+            .is_err()
+        );
+        // 拒绝相对路径与 ..。
+        assert!(
+            MountPlan::new(
+                "11111111-2222-3333-4444-555555555555",
+                FilesystemKind::Ext4,
+                "mnt/x"
+            )
+            .is_err()
+        );
+        assert!(
+            MountPlan::new(
+                "11111111-2222-3333-4444-555555555555",
+                FilesystemKind::Ext4,
+                "/mnt/../etc"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn scrub_plan_targets_mount_point_only() {
+        let plan = ScrubPlan::new("11111111-2222-3333-4444-555555555555", "/mnt/media")
+            .expect("scrub plan");
+        assert_eq!(
+            plan.steps[0].to_display(),
+            "btrfs scrub start -B /mnt/media"
+        );
+        assert_eq!(plan.plan_json["kind"], json!("scrub"));
+        assert_eq!(plan.fs_uuid(), "11111111-2222-3333-4444-555555555555");
+        assert!(ScrubPlan::new("11111111-2222-3333-4444-555555555555", "/").is_err());
+        assert!(ScrubPlan::new("nope", "/mnt/media").is_err());
+    }
+
+    #[test]
+    fn unmount_plan_can_be_built_without_pool_record() {
+        let plan = UnmountPlan::from_mount("media", "/mnt/media").expect("unmount plan");
+        assert_eq!(plan.steps[0].to_display(), "umount /mnt/media");
+        assert_eq!(plan.plan_json["kind"], json!("unmount_pool"));
+        assert_eq!(plan.plan_json["name"], json!("media"));
+        // 计划里不含随机的 pool_id：两边独立构造摘要一致。
+        assert!(plan.plan_json.get("pool_id").is_none());
+        assert!(UnmountPlan::from_mount("media", "/").is_err());
+        assert!(UnmountPlan::from_mount("", "/mnt/media").is_err());
+    }
+
+    #[test]
+    fn destroy_plan_is_reproducible_from_fields() {
+        let pool_id = PoolId::new();
+        let members = vec![id("a"), id("b")];
+        let mut pool = Pool::new(
+            "media",
+            "11111111-2222-3333-4444-555555555555",
+            "/mnt/media",
+            FilesystemKind::Btrfs,
+            members.clone(),
+        );
+        pool.profiles = Some(BtrfsProfiles::new(BtrfsProfile::Raid1, BtrfsProfile::Raid1));
+        pool.status = PoolStatus::Online;
+
+        let from_record = DestroyPoolPlan::from_pool(&pool).expect("from pool");
+        // 用同样的字段（不同 PoolId）构造：摘要必须由传入的 pool_id 决定。
+        let rebuilt = DestroyPoolPlan::from_parts(
+            pool.id,
+            &pool.name,
+            pool.filesystem,
+            &pool.fs_uuid,
+            &members,
+            &pool.mount_path,
+        )
+        .expect("from parts");
+        assert_eq!(from_record, rebuilt);
+        assert_eq!(from_record.plan_json, rebuilt.plan_json);
+
+        let other_id = DestroyPoolPlan::from_parts(
+            pool_id,
+            &pool.name,
+            pool.filesystem,
+            &pool.fs_uuid,
+            &members,
+            &pool.mount_path,
+        )
+        .expect("other id");
+        assert_ne!(
+            from_record.digest(OperationKind::StoragePoolDestroy),
+            other_id.digest(OperationKind::StoragePoolDestroy),
+            "不同的池标识必须得到不同摘要"
+        );
+        // 卸载 ≠ 销毁。
+        let unmount = UnmountPlan::from_pool(&pool).expect("unmount");
+        assert_ne!(unmount.plan_json, from_record.plan_json);
     }
 }

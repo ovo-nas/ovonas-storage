@@ -42,8 +42,8 @@ pub mod prelude {
     pub use crate::host::{HostFs, RealHost};
     pub use crate::mount::{FstabEntry, MountEntry, mount_command, parse_fstab, umount_command};
     pub use crate::pool::{
-        CreatePoolPlan, DestroyPoolPlan, ImportPoolPlan, Pool, PoolId, PoolObservation,
-        PoolReconciliation, PoolStatus, UnmountPlan, WipePlan, reconcile,
+        CreatePoolPlan, DestroyPoolPlan, ImportPoolPlan, MountPlan, Pool, PoolId, PoolObservation,
+        PoolReconciliation, PoolStatus, ScrubPlan, UnmountPlan, WipePlan, reconcile,
     };
     pub use crate::safety::{
         ProtectionReport, SafetyAssessment, SafetyLevel, assess, classify, system_footprint,
