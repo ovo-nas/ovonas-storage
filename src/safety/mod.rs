@@ -1,22 +1,22 @@
-//! 系统盘三级保护判定（§4.6 / §2.3 / §21.3）。
+//! 系统盘三级保护判定（§4.6 / §21.3 / ADR-0013）。
 //!
 //! 判定来源：
 //! - `/proc/self/mountinfo`：根、`/boot`、`/efi`、`/boot/efi` 所在块设备；
-//! - 设备映射上游链：`/sys/class/block/<dev>/slaves`（LVM / LUKS / DM，尽力而为）；
-//! - `/proc/cmdline` 的 `root=`（支持 `UUID=` / `PARTUUID=` / `LABEL=`）；
-//! - `/etc/fstab` 中与系统挂载点相关的条目；
-//! - `/proc/swaps` 的 swap 设备。
+//! - `/proc/cmdline` 的 `root=` 与 `rootfstype=`；
+//! - `/etc/fstab` 中的 `/`、`/boot`、`/efi`、`/boot/efi` 与 swap 条目；
+//! - `/proc/swaps` 的 swap 设备；
+//! - 设备映射依赖链：`/sys/class/block/<dev>/slaves`（LVM PV / LUKS 底层 / DM 上游）
+//!   与 `holders`（叠在系统设备之上的 DM/MD 设备）。
 //!
 //! 等级规则：
-//! - 设备本身承载根/boot/efi/swap，或是这些设备的底层 PV → `PrimarySystem`；
-//! - 承载系统数据的整盘（含"根分区的父设备"）→ `PrimarySystem`；
-//! - 与系统设备同盘的其他分区 → `MayContainSystemData`；
-//! - 其余 → `Normal`；
-//! - **无法判定默认锁定**：无法识别根设备时整机判定为 `PrimarySystem`；
-//!   单个目标设备无法确认身份时按 `MayContainSystemData`（可人工解锁）处理。
+//! - **PrimarySystem（硬锁）**：直接承载根/boot/efi/swap 的设备；承载系统数据链的整盘；
+//!   以及**无法判定**的情况（来源不可读、设备身份无法解析、设备不在 sysfs 中）；
+//! - **MayContainSystemData（软锁）**：同盘的其他分区、处于系统设备依赖链上的
+//!   PV/LUKS 底层/父设备、叠在系统设备之上的 holders；可人工解锁，且仅对当前操作有效；
+//! - **Normal**：其余设备。
 //!
-//! **本模块只做判定，不做授权。** Root Helper 必须独立重新判定，不能沿用 Core 的
-//! 结论；"已解锁"状态只对当前操作有效（§4.6 / §21.3）。
+//! **本模块只做判定，不做授权。** Root Helper 必须独立重新扫描并判定，不能沿用 Core
+//! 的结论；"已解锁"状态只对当前操作有效（§4.6 / §21.3）。
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
@@ -25,7 +25,9 @@ use crate::device::partition;
 use crate::error::Result;
 use crate::filesystem::validate_device_argument;
 use crate::host::HostFs;
-use crate::mount;
+use crate::mount::{self, FstabEntry};
+
+const SYS_CLASS_BLOCK: &str = "sys/class/block";
 
 /// 三级保护等级。
 #[derive(
@@ -88,7 +90,7 @@ pub enum ReasonCode {
     Fstab,
     /// 与系统设备同盘。
     SameDisk,
-    /// LVM / LUKS / DM 上游链。
+    /// LVM / LUKS / DM 依赖链（上游或下游）。
     UpstreamChain,
     /// 设备本身承载系统数据。
     SystemDevice,
@@ -144,12 +146,14 @@ impl std::fmt::Display for ProtectionReason {
     }
 }
 
-/// 整机的"系统足迹"：哪些设备/整盘承载系统数据。
+/// 整机的"系统足迹"。
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SystemFootprint {
-    /// 内核名集合：根/boot/efi/swap 设备及其上游链。
-    pub primary_devices: BTreeSet<String>,
-    /// 承载系统数据的整盘（含虚拟设备本身）。
+    /// 直接承载系统挂载的块设备（根/boot/efi/swap 的 source）。
+    pub system_devices: BTreeSet<String>,
+    /// 系统设备的依赖链：上游 `slaves`（PV/LUKS 底层）与下游 `holders`。
+    pub dependent_devices: BTreeSet<String>,
+    /// 承载系统设备或依赖链的整盘。
     pub primary_disks: BTreeSet<String>,
     /// 判定依据（同时用于展示"锁定原因"）。
     pub evidence: Vec<ProtectionReason>,
@@ -161,11 +165,17 @@ impl SystemFootprint {
     /// 目标设备是否直接承载系统数据。
     #[must_use]
     pub fn is_system_device(&self, kernel_name: &str) -> bool {
-        self.primary_devices.contains(kernel_name) || self.primary_disks.contains(kernel_name)
+        self.system_devices.contains(kernel_name) || self.primary_disks.contains(kernel_name)
+    }
+
+    /// 目标设备是否处于系统设备的依赖链上。
+    #[must_use]
+    pub fn is_dependent_device(&self, kernel_name: &str) -> bool {
+        self.dependent_devices.contains(kernel_name)
     }
 }
 
-/// 判定结果。
+/// 判定结果（带结构化原因）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProtectionReport {
     pub level: SafetyLevel,
@@ -210,6 +220,38 @@ impl ProtectionReport {
     }
 }
 
+/// 面向 Core / CLI 的简化判定结果：等级 + 可展示的中文原因。
+///
+/// 这只是**判定**，不是授权；Helper 收到操作请求时必须重新调用本 crate 独立判定。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SafetyAssessment {
+    pub level: SafetyLevel,
+    pub reasons: Vec<String>,
+}
+
+impl SafetyAssessment {
+    #[must_use]
+    pub fn is_locked(&self) -> bool {
+        self.level.is_locked()
+    }
+
+    #[must_use]
+    pub fn requires_manual_unlock(&self) -> bool {
+        self.level.can_manual_unlock()
+    }
+
+    #[must_use]
+    pub fn summary(&self) -> String {
+        if self.reasons.is_empty() {
+            return self.level.to_string();
+        }
+        format!("{}：{}", self.level, self.reasons.join("；"))
+    }
+}
+
+// 保持与旧调用方兼容：fstab 解析统一放在 [`crate::mount`]。
+pub use crate::mount::{parse_fstab, read_fstab};
+
 /// 收集整机系统足迹；永不返回错误，读不到的来源会记录为证据并降低可信度。
 #[must_use]
 pub fn system_footprint(host: &dyn HostFs) -> SystemFootprint {
@@ -234,7 +276,7 @@ pub fn system_footprint(host: &dyn HostFs) -> SystemFootprint {
                 if code == ReasonCode::Root {
                     saw_root = true;
                 }
-                record_source(
+                record_direct(
                     host,
                     &mut footprint,
                     &entry.source,
@@ -260,19 +302,27 @@ pub fn system_footprint(host: &dyn HostFs) -> SystemFootprint {
     }
 
     match host.read("proc/cmdline") {
-        Ok(cmdline) => match cmdline_root(&cmdline) {
-            Some(root) => record_source(
-                host,
-                &mut footprint,
-                &root,
-                ReasonCode::KernelCmdline,
-                "内核 root= 参数",
-            ),
-            None => footprint.evidence.push(ProtectionReason::new(
-                ReasonCode::KernelCmdline,
-                "内核 cmdline 未提供 root= 参数",
-            )),
-        },
+        Ok(cmdline) => {
+            match cmdline_root(&cmdline) {
+                Some(root) => record_direct(
+                    host,
+                    &mut footprint,
+                    &root,
+                    ReasonCode::KernelCmdline,
+                    "内核 root= 参数",
+                ),
+                None => footprint.evidence.push(ProtectionReason::new(
+                    ReasonCode::KernelCmdline,
+                    "内核 cmdline 未提供 root= 参数",
+                )),
+            }
+            if let Some(rootfstype) = cmdline_rootfstype(&cmdline) {
+                footprint.evidence.push(ProtectionReason::new(
+                    ReasonCode::KernelCmdline,
+                    format!("内核 rootfstype={rootfstype}"),
+                ));
+            }
+        }
         Err(error) => {
             footprint.conclusive = false;
             footprint.evidence.push(ProtectionReason::new(
@@ -282,13 +332,13 @@ pub fn system_footprint(host: &dyn HostFs) -> SystemFootprint {
         }
     }
 
-    match host.read("etc/fstab") {
-        Ok(text) => {
-            for entry in parse_fstab(&text) {
-                if !is_system_fstab_entry(&entry) {
+    match mount::read_fstab(host) {
+        Ok(entries) => {
+            for entry in &entries {
+                if !is_system_fstab_entry(entry) {
                     continue;
                 }
-                record_source(
+                record_direct(
                     host,
                     &mut footprint,
                     &entry.source,
@@ -306,7 +356,7 @@ pub fn system_footprint(host: &dyn HostFs) -> SystemFootprint {
     match host.read("proc/swaps") {
         Ok(text) => {
             for device in parse_swap_devices(&text) {
-                record_source(host, &mut footprint, &device, ReasonCode::Swap, "swap 设备");
+                record_direct(host, &mut footprint, &device, ReasonCode::Swap, "swap 设备");
             }
         }
         Err(_) => footprint.evidence.push(ProtectionReason::new(
@@ -315,7 +365,7 @@ pub fn system_footprint(host: &dyn HostFs) -> SystemFootprint {
         )),
     }
 
-    if footprint.primary_devices.is_empty() {
+    if footprint.system_devices.is_empty() {
         footprint.conclusive = false;
         footprint.evidence.push(ProtectionReason::new(
             ReasonCode::Undetermined,
@@ -326,20 +376,17 @@ pub fn system_footprint(host: &dyn HostFs) -> SystemFootprint {
     footprint
 }
 
-/// 判定目标设备的保护等级。
+/// 判定目标设备的保护等级（结构化结果）。
 ///
 /// `target` 必须是 `/dev/...` 路径（by-id / mapper / 内核名均可），
-/// 不允许相对路径或注入字符。
+/// 不允许相对路径或注入字符。**本函数只判定，不授权。**
 pub fn classify(host: &dyn HostFs, target: &str) -> Result<ProtectionReport> {
     validate_device_argument(target)?;
     let footprint = system_footprint(host);
     let Some(kernel_name) = normalize_device_name(host, target) else {
         return Ok(protected_report(
-            if footprint.conclusive {
-                SafetyLevel::MayContainSystemData
-            } else {
-                SafetyLevel::PrimarySystem
-            },
+            // 连设备身份都无法确认：默认硬锁，不允许通过 ovoNAS 操作。
+            SafetyLevel::PrimarySystem,
             vec![ProtectionReason::new(
                 ReasonCode::UnknownDevice,
                 format!("无法把 {target} 解析为块设备，按默认锁定处理"),
@@ -348,21 +395,30 @@ pub fn classify(host: &dyn HostFs, target: &str) -> Result<ProtectionReport> {
         ));
     };
     let disk = disk_of(host, &kernel_name);
+    let partition = is_partition_device(host, &kernel_name);
+    let mut reasons = related_evidence(&footprint, &kernel_name, &disk);
 
-    let mut reasons: Vec<ProtectionReason> = related_evidence(&footprint, &kernel_name, &disk);
-
-    let level = if footprint.primary_devices.contains(&kernel_name) {
+    let level = if footprint.system_devices.contains(&kernel_name) {
         reasons.push(ProtectionReason::new(
             ReasonCode::SystemDevice,
-            format!("{kernel_name} 直接承载系统数据（{}）", target),
+            format!("{kernel_name} 直接承载系统数据（{target}）"),
         ));
         SafetyLevel::PrimarySystem
-    } else if footprint.primary_disks.contains(&kernel_name) {
+    } else if !partition && footprint.primary_disks.contains(&kernel_name) {
         reasons.push(ProtectionReason::new(
             ReasonCode::SystemDevice,
-            format!("{kernel_name} 是承载系统数据的整盘"),
+            format!("{kernel_name} 是承载系统数据链的整盘"),
         ));
         SafetyLevel::PrimarySystem
+    } else if footprint.dependent_devices.contains(&kernel_name) {
+        reasons.push(ProtectionReason::new(
+            ReasonCode::UpstreamChain,
+            format!(
+                "{kernel_name} 处于系统设备的依赖链上（PV/LUKS/DM 上游或 holders），\
+                 可能包含系统数据"
+            ),
+        ));
+        SafetyLevel::MayContainSystemData
     } else if footprint.primary_disks.contains(&disk) {
         reasons.push(ProtectionReason::new(
             ReasonCode::SameDisk,
@@ -375,21 +431,30 @@ pub fn classify(host: &dyn HostFs, target: &str) -> Result<ProtectionReport> {
             "系统盘判定不完整，按默认锁定处理",
         ));
         SafetyLevel::PrimarySystem
-    } else if !host.exists(&format!("sys/class/block/{kernel_name}")) {
+    } else if !host.exists(&format!("{SYS_CLASS_BLOCK}/{kernel_name}")) {
         reasons.push(ProtectionReason::new(
             ReasonCode::UnknownDevice,
             format!("{kernel_name} 不在 sysfs 中，无法确认用途"),
         ));
-        return Ok(protected_report(
-            SafetyLevel::MayContainSystemData,
-            reasons,
-            false,
-        ));
+        return Ok(protected_report(SafetyLevel::PrimarySystem, reasons, false));
     } else {
         SafetyLevel::Normal
     };
 
     Ok(protected_report(level, reasons, footprint.conclusive))
+}
+
+/// 简化判定：等级 + 中文原因字符串，直接给 UI / CLI 用。
+pub fn assess(host: &dyn HostFs, target: &str) -> Result<SafetyAssessment> {
+    let report = classify(host, target)?;
+    Ok(SafetyAssessment {
+        level: report.level,
+        reasons: report
+            .reasons
+            .into_iter()
+            .map(|reason| reason.detail)
+            .collect(),
+    })
 }
 
 fn protected_report(
@@ -455,7 +520,7 @@ pub fn normalize_device_name(host: &dyn HostFs, value: &str) -> Option<String> {
 /// 整盘名：分区返回父设备，虚拟设备与整盘返回自身。
 #[must_use]
 pub fn disk_of(host: &dyn HostFs, kernel_name: &str) -> String {
-    if let Ok(target) = host.read_link(&format!("sys/class/block/{kernel_name}")) {
+    if let Ok(target) = host.read_link(&format!("{SYS_CLASS_BLOCK}/{kernel_name}")) {
         if let Some(parent) = target
             .parent()
             .and_then(Path::file_name)
@@ -469,13 +534,20 @@ pub fn disk_of(host: &dyn HostFs, kernel_name: &str) -> String {
     if let Some(parent) = partition::partition_parent(kernel_name) {
         // 分区条目可能尚未出现在 class/block（例如设备刚插入），按命名推断，
         // 仅当父整盘在 sysfs 中可见时才采信。
-        if host.exists(&format!("sys/class/block/{parent}"))
-            || host.exists(&format!("sys/class/block/{kernel_name}/partition"))
+        if host.exists(&format!("{SYS_CLASS_BLOCK}/{parent}"))
+            || host.exists(&format!("{SYS_CLASS_BLOCK}/{kernel_name}/partition"))
         {
             return parent;
         }
     }
     kernel_name.to_owned()
+}
+
+/// 是否是分区（sysfs 属性优先，命名推断兜底）。
+#[must_use]
+pub fn is_partition_device(host: &dyn HostFs, kernel_name: &str) -> bool {
+    host.exists(&format!("{SYS_CLASS_BLOCK}/{kernel_name}/partition"))
+        || partition::partition_parent(kernel_name).is_some()
 }
 
 /// `/proc/cmdline` 中的 `root=` 值（保持原样，可能是 UUID= / 设备路径）。
@@ -488,36 +560,14 @@ pub fn cmdline_root(cmdline: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/// fstab 条目（只保留判定需要的字段）。
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct FstabEntry {
-    pub source: String,
-    pub mount_point: String,
-    pub fs_type: String,
-    pub options: Vec<String>,
-}
-
-/// 解析 fstab：跳过空行与注释，字段不足 4 个的行忽略。
+/// `/proc/cmdline` 中的 `rootfstype=` 值。
 #[must_use]
-pub fn parse_fstab(text: &str) -> Vec<FstabEntry> {
-    let mut entries = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 4 {
-            continue;
-        }
-        entries.push(FstabEntry {
-            source: fields[0].to_owned(),
-            mount_point: fields[1].to_owned(),
-            fs_type: fields[2].to_owned(),
-            options: fields[3].split(',').map(str::to_owned).collect(),
-        });
-    }
-    entries
+pub fn cmdline_rootfstype(cmdline: &str) -> Option<String> {
+    cmdline
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix("rootfstype="))
+        .map(str::to_owned)
+        .filter(|value| !value.is_empty())
 }
 
 fn is_system_fstab_entry(entry: &FstabEntry) -> bool {
@@ -541,8 +591,8 @@ pub fn parse_swap_devices(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// 把系统设备及其上游链记入足迹。
-fn record_source(
+/// 记录一个直接承载系统数据的设备，并展开其依赖链。
+fn record_direct(
     host: &dyn HostFs,
     footprint: &mut SystemFootprint,
     raw: &str,
@@ -556,36 +606,47 @@ fn record_source(
         ));
         return;
     };
+    footprint.system_devices.insert(kernel_name.clone());
     footprint.evidence.push(ProtectionReason::new(
         code,
         format!("{context}：{raw} → {kernel_name}"),
     ));
-    expand_upstream(host, footprint, &kernel_name, context);
+    expand_chain(host, footprint, &kernel_name, context);
 }
 
-/// 沿 `slaves` 向上游展开（LVM PV / LUKS 底层设备 / DM 链），并记录整盘。
-fn expand_upstream(
-    host: &dyn HostFs,
-    footprint: &mut SystemFootprint,
-    kernel_name: &str,
-    context: &str,
-) {
-    let mut queue = VecDeque::from([kernel_name.to_owned()]);
+/// 沿 `slaves`（上游：PV / LUKS 底层）与 `holders`（下游：DM/MD）
+/// 双向展开依赖链，并记录整盘。
+fn expand_chain(host: &dyn HostFs, footprint: &mut SystemFootprint, root: &str, context: &str) {
+    let mut queue = VecDeque::from([root.to_owned()]);
     let mut visited = BTreeSet::new();
     while let Some(name) = queue.pop_front() {
         if !visited.insert(name.clone()) {
             continue;
         }
-        footprint.primary_devices.insert(name.clone());
-        footprint.primary_disks.insert(disk_of(host, &name));
+        if name != root {
+            footprint.dependent_devices.insert(name.clone());
+        }
+        let disk = disk_of(host, &name);
+        if disk != name {
+            // 分区：记录父整盘。
+            footprint.primary_disks.insert(disk);
+        } else if !is_virtual_device_name(&name) {
+            // 物理整盘本身。
+            footprint.primary_disks.insert(name.clone());
+        }
+        // 虚拟设备（dm-/md/loop...）不是"整盘"，不写入 primary_disks，
+        // 否则 holders 展开出的 dm-5 会被误判成整盘而被硬锁。
 
-        if let Ok(slaves) = host.list(&format!("sys/class/block/{name}/slaves")) {
-            for slave in slaves {
+        for (relation, label) in [("slaves", "上游"), ("holders", "下游")] {
+            let Ok(names) = host.list(&format!("{SYS_CLASS_BLOCK}/{name}/{relation}")) else {
+                continue;
+            };
+            for relative in names {
                 footprint.evidence.push(ProtectionReason::new(
                     ReasonCode::UpstreamChain,
-                    format!("{name} 的上游设备 {slave}（LVM/LUKS/DM 链，来自{context}）"),
+                    format!("{name} 的{label}设备 {relative}（LVM/LUKS/DM 链，来自{context}）"),
                 ));
-                queue.push_back(slave);
+                queue.push_back(relative);
             }
         }
     }
@@ -596,6 +657,13 @@ fn link_target_name(target: &Path) -> Option<String> {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| !name.is_empty())
+}
+
+/// 虚拟块设备的命名（无物理整盘含义）。
+fn is_virtual_device_name(name: &str) -> bool {
+    ["dm-", "md", "loop", "zram", "ram", "nbd"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
 }
 
 #[cfg(test)]
@@ -616,7 +684,7 @@ mod tests {
             )
             .file(
                 "proc/cmdline",
-                "BOOT_IMAGE=/vmlinuz-linux root=/dev/nvme0n1p2 ro quiet\n",
+                "BOOT_IMAGE=/vmlinuz-linux root=/dev/nvme0n1p2 rootfstype=ext4 ro quiet\n",
             )
             .file(
                 "proc/swaps",
@@ -645,6 +713,14 @@ UUID=11111111-2222-3333-4444-555555555555 /               ext4 defaults 0 1
             .link(
                 "sys/class/block/nvme0n1p2",
                 "../devices/pci0000:00/block/nvme0n1/nvme0n1p2",
+            )
+            .link(
+                "sys/class/block/nvme0n1p1",
+                "../devices/pci0000:00/block/nvme0n1/nvme0n1p1",
+            )
+            .link(
+                "sys/class/block/nvme0n1p4",
+                "../devices/pci0000:00/block/nvme0n1/nvme0n1p4",
             )
             .link("sys/class/block/sdb", "../devices/pci0000:00/block/sdb")
             .link(
@@ -676,7 +752,10 @@ UUID=11111111-2222-3333-4444-555555555555 /               ext4 defaults 0 1
 31 30 253:1 / /boot rw,relatime shared:2 - ext4 /dev/nvme0n1p1 rw
 ",
             )
-            .file("proc/cmdline", "root=/dev/mapper/vg-root ro\n")
+            .file(
+                "proc/cmdline",
+                "root=/dev/mapper/vg-root rootfstype=ext4 ro\n",
+            )
             .file(
                 "proc/swaps",
                 "Filename Type Size Used Priority\n/dev/dm-1 partition 8388604 0 -2\n",
@@ -685,8 +764,11 @@ UUID=11111111-2222-3333-4444-555555555555 /               ext4 defaults 0 1
             .link("dev/mapper/vg-swap", "../dm-1")
             .link("sys/class/block/dm-0", "../devices/virtual/block/dm-0")
             .link("sys/class/block/dm-1", "../devices/virtual/block/dm-1")
+            // dm-0 的上游是 PV 分区 nvme0n1p3。
             .link("sys/class/block/dm-0/slaves/nvme0n1p3", "../../nvme0n1p3")
             .link("sys/class/block/dm-1/slaves/nvme0n1p4", "../../nvme0n1p4")
+            // 反过来，PV 分区持有 dm-0。
+            .link("sys/class/block/nvme0n1p3/holders/dm-0", "../../dm-0")
             .link(
                 "sys/class/block/nvme0n1",
                 "../devices/pci0000:00/block/nvme0n1",
@@ -703,6 +785,10 @@ UUID=11111111-2222-3333-4444-555555555555 /               ext4 defaults 0 1
                 "sys/class/block/nvme0n1p4",
                 "../devices/pci0000:00/block/nvme0n1/nvme0n1p4",
             )
+            .link(
+                "sys/class/block/nvme0n1p5",
+                "../devices/pci0000:00/block/nvme0n1/nvme0n1p5",
+            )
             .link("sys/class/block/sda", "../devices/pci0000:00/block/sda")
             .link(
                 "sys/class/block/sda1",
@@ -715,17 +801,20 @@ UUID=11111111-2222-3333-4444-555555555555 /               ext4 defaults 0 1
     fn footprint_marks_root_boot_efi_and_swap() {
         let footprint = system_footprint(&simple_host());
         assert!(footprint.conclusive);
-        assert!(footprint.primary_devices.contains("nvme0n1p2"));
-        assert!(footprint.primary_devices.contains("nvme0n1p1"));
-        assert!(footprint.primary_devices.contains("nvme0n1p4"));
+        assert!(footprint.system_devices.contains("nvme0n1p2"));
+        assert!(footprint.system_devices.contains("nvme0n1p1"));
+        assert!(footprint.system_devices.contains("nvme0n1p4"));
         // fstab 中的 /boot/efi 条目指向另一块盘。
-        assert!(footprint.primary_devices.contains("sdd1"));
+        assert!(footprint.system_devices.contains("sdd1"));
         assert!(footprint.primary_disks.contains("nvme0n1"));
         assert!(footprint.primary_disks.contains("sdd"));
         // /mnt/extra 不是系统挂载点。
-        assert!(!footprint.primary_devices.contains("sdc1"));
+        assert!(!footprint.system_devices.contains("sdc1"));
         // swapfile 不是块设备。
-        assert!(!footprint.primary_devices.contains("swapfile"));
+        assert!(!footprint.system_devices.contains("swapfile"));
+        assert!(footprint.evidence.iter().any(|reason| {
+            reason.code == ReasonCode::KernelCmdline && reason.detail.contains("rootfstype=ext4")
+        }));
     }
 
     #[test]
@@ -778,28 +867,72 @@ UUID=11111111-2222-3333-4444-555555555555 /               ext4 defaults 0 1
     }
 
     #[test]
-    fn lvm_chain_marks_pv_and_disk_as_primary() {
+    fn lvm_chain_marks_pv_disk_and_holders_correctly() {
         let host = lvm_host();
         let footprint = system_footprint(&host);
-        assert!(footprint.primary_devices.contains("dm-0"));
-        assert!(footprint.primary_devices.contains("nvme0n1p3"));
-        assert!(footprint.primary_devices.contains("dm-1"));
-        assert!(footprint.primary_devices.contains("nvme0n1p4"));
+        assert!(footprint.system_devices.contains("dm-0"));
+        assert!(footprint.system_devices.contains("nvme0n1p1"));
+        // 上游 PV 与 swap 的底层分区属于依赖链，不是直接系统设备。
+        assert!(footprint.dependent_devices.contains("nvme0n1p3"));
+        assert!(footprint.dependent_devices.contains("nvme0n1p4"));
         assert!(footprint.primary_disks.contains("nvme0n1"));
 
+        // 根 dm 设备本身：PrimarySystem。
+        let root = classify(&host, "/dev/mapper/vg-root").expect("classify");
+        assert_eq!(root.level, SafetyLevel::PrimarySystem);
+
+        // 底层 PV 分区：MayContainSystemData（§21.3：依赖的 PV）。
         let pv = classify(&host, "/dev/nvme0n1p3").expect("classify");
-        assert_eq!(pv.level, SafetyLevel::PrimarySystem);
+        assert_eq!(pv.level, SafetyLevel::MayContainSystemData);
+        assert!(pv.requires_manual_unlock());
         assert!(
             pv.reasons
                 .iter()
                 .any(|reason| reason.code == ReasonCode::UpstreamChain)
         );
 
-        let sibling = classify(&host, "/dev/nvme0n1p1").expect("classify");
-        assert_eq!(sibling.level, SafetyLevel::PrimarySystem);
+        // 同盘的启动分区直接承载系统数据：PrimarySystem。
+        let boot = classify(&host, "/dev/nvme0n1p1").expect("classify");
+        assert_eq!(boot.level, SafetyLevel::PrimarySystem);
+
+        // 同盘其他分区：MayContainSystemData。
+        let sibling = classify(&host, "/dev/nvme0n1p5").expect("classify");
+        assert_eq!(sibling.level, SafetyLevel::MayContainSystemData);
+
+        // 整盘 nvme0n1 承载系统链：PrimarySystem。
+        let disk = classify(&host, "/dev/nvme0n1").expect("classify");
+        assert_eq!(disk.level, SafetyLevel::PrimarySystem);
 
         let other = classify(&host, "/dev/sda1").expect("classify");
         assert_eq!(other.level, SafetyLevel::Normal);
+    }
+
+    #[test]
+    fn holders_of_system_device_are_soft_locked() {
+        // 根直接在一个整盘 sdb 上，sdb 之上又叠了一个 dm-5（例如 LUKS 容器）。
+        let host = FixtureHost::new()
+            .file(
+                "proc/self/mountinfo",
+                "30 20 8:16 / / rw,relatime shared:1 - ext4 /dev/sdb rw\n",
+            )
+            .file("proc/cmdline", "root=/dev/sdb ro\n")
+            .link("sys/class/block/sdb", "../devices/pci0000:00/block/sdb")
+            .link("sys/class/block/sdb/holders/dm-5", "../../dm-5")
+            .link("sys/class/block/dm-5", "../devices/virtual/block/dm-5")
+            .file("sys/class/block/sdb/size", "1000\n")
+            .file("sys/class/block/dm-5/size", "1000\n")
+            .file("sys/class/block/sda/size", "1000\n");
+        let footprint = system_footprint(&host);
+        assert!(footprint.system_devices.contains("sdb"));
+        assert!(footprint.dependent_devices.contains("dm-5"));
+        let holder = classify(&host, "/dev/dm-5").expect("classify");
+        assert_eq!(holder.level, SafetyLevel::MayContainSystemData);
+        assert!(
+            holder
+                .reasons
+                .iter()
+                .any(|reason| reason.code == ReasonCode::UpstreamChain)
+        );
     }
 
     #[test]
@@ -820,11 +953,13 @@ UUID=11111111-2222-3333-4444-555555555555 /               ext4 defaults 0 1
     }
 
     #[test]
-    fn unknown_device_is_locked_without_conclusion() {
+    fn unknown_device_defaults_to_hard_lock() {
         let host = simple_host();
         let report = classify(&host, "/dev/sdz").expect("classify");
-        assert_eq!(report.level, SafetyLevel::MayContainSystemData);
+        // 无法判定用途 → 默认硬锁。
+        assert_eq!(report.level, SafetyLevel::PrimarySystem);
         assert!(!report.conclusive);
+        assert!(!report.requires_manual_unlock());
         assert!(
             report
                 .reasons
@@ -838,7 +973,7 @@ UUID=11111111-2222-3333-4444-555555555555 /               ext4 defaults 0 1
         let host = FixtureHost::new();
         let footprint = system_footprint(&host);
         assert!(!footprint.conclusive);
-        assert!(footprint.primary_devices.is_empty());
+        assert!(footprint.system_devices.is_empty());
         let report = classify(&host, "/dev/sda1").expect("classify");
         assert_eq!(report.level, SafetyLevel::PrimarySystem);
         assert!(!report.conclusive);
@@ -853,9 +988,29 @@ UUID=11111111-2222-3333-4444-555555555555 /               ext4 defaults 0 1
     }
 
     #[test]
-    fn cmdline_root_supports_uuid_and_plain_paths() {
+    fn safety_assessment_carries_string_reasons() {
+        let host = simple_host();
+        let assessment = assess(&host, "/dev/nvme0n1").expect("assess");
+        assert_eq!(assessment.level, SafetyLevel::PrimarySystem);
+        assert!(assessment.is_locked());
+        assert!(!assessment.requires_manual_unlock());
+        assert!(
+            assessment
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("系统"))
+        );
+        assert!(assessment.summary().contains("primary_system"));
+
+        let data = assess(&host, "/dev/sdb1").expect("assess");
+        assert_eq!(data.level, SafetyLevel::Normal);
+        assert!(!data.is_locked());
+    }
+
+    #[test]
+    fn cmdline_root_and_rootfstype_are_parsed() {
         assert_eq!(
-            cmdline_root("ro root=UUID=abcd qui").as_deref(),
+            cmdline_root("ro root=UUID=abcd quiet").as_deref(),
             Some("UUID=abcd")
         );
         assert_eq!(
@@ -863,6 +1018,11 @@ UUID=11111111-2222-3333-4444-555555555555 /               ext4 defaults 0 1
             Some("/dev/nvme0n1p2")
         );
         assert_eq!(cmdline_root("ro quiet"), None);
+        assert_eq!(
+            cmdline_rootfstype("root=/dev/sda1 rootfstype=btrfs ro").as_deref(),
+            Some("btrfs")
+        );
+        assert_eq!(cmdline_rootfstype("root=/dev/sda1 ro"), None);
     }
 
     #[test]
@@ -876,6 +1036,8 @@ UUID=11111111-2222-3333-4444-555555555555 /               ext4 defaults 0 1
             mount_point: "none".to_owned(),
             fs_type: "swap".to_owned(),
             options: Vec::new(),
+            is_read_only: false,
+            fs_uuid: None,
         };
         assert!(is_system_fstab_entry(&swap));
     }

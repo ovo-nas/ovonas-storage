@@ -1,11 +1,14 @@
 //! 分区模型与内核命名解析。
 //!
 //! `/dev/sdX` 这类内核名会随插拔顺序变化，**不能**作为授权目标（§21.3）。
-//! 分区本身可以携带 PARTUUID / UUID，作为 `/dev/disk/by-id` 缺失时的次选稳定标识。
+//! 分区本身携带 PARTUUID / UUID / by-id 分区链接，作为稳定标识。
+//!
+//! 分区的 `transport` / `rotational` / `read_only` 在 sysfs 里通常缺失，
+//! 由 [`crate::device::discovery`] 从父设备继承后再填充。
 
 use std::path::PathBuf;
 
-use crate::device::discovery::{StableDeviceId, StableIdKind};
+use crate::device::discovery::{StableDeviceId, StableIdKind, Transport, transport_label};
 
 /// 一个分区。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -19,6 +22,18 @@ pub struct Partition {
     pub size_bytes: u64,
     /// 起始扇区（sysfs `start`，部分设备缺失）。
     pub start_sector: Option<u64>,
+    /// sysfs `ro`（缺失时继承父设备）。
+    pub read_only: bool,
+    /// 是否旋转介质（缺失时继承父设备）。
+    pub rotational: Option<bool>,
+    /// 传输类型（缺失时继承父设备）。
+    pub transport: Option<Transport>,
+    /// 依赖本分区的下游设备（`holders`，例如分区上的 dm-0）。
+    pub holders: Vec<String>,
+    /// 本分区依赖的上游设备（`slaves`，少数 MD/LVM 布局会出现）。
+    pub slaves: Vec<String>,
+    /// `/dev/disk/by-id/*-partN` 形式的稳定标识。
+    pub by_id: Option<StableDeviceId>,
     /// GPT/MBR 分区 UUID（`/dev/disk/by-partuuid`）。
     pub partuuid: Option<String>,
     /// 文件系统 UUID（`/dev/disk/by-uuid`），未格式化时为 `None`。
@@ -26,9 +41,12 @@ pub struct Partition {
 }
 
 impl Partition {
-    /// 稳定标识：PARTUUID 优先于文件系统 UUID。
+    /// 稳定标识优先级：by-id 分区链接 > PARTUUID > 文件系统 UUID。
     #[must_use]
     pub fn stable_id(&self) -> Option<StableDeviceId> {
+        if let Some(id) = &self.by_id {
+            return Some(id.clone());
+        }
         if let Some(partuuid) = &self.partuuid {
             return Some(StableDeviceId::new(
                 StableIdKind::PartUuid,
@@ -44,6 +62,24 @@ impl Partition {
     #[must_use]
     pub fn is_formatted(&self) -> bool {
         self.uuid.is_some()
+    }
+
+    /// 是否只读（分区或父设备只读）。
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// 传输类型展示文案。
+    #[must_use]
+    pub fn transport_label(&self) -> &'static str {
+        transport_label(self.transport)
+    }
+
+    /// 是否有下游依赖（有则说明分区被 LVM/LUKS/MD 占用，不能直接格式化）。
+    #[must_use]
+    pub fn is_in_use_by_dm(&self) -> bool {
+        !self.holders.is_empty()
     }
 }
 
@@ -107,6 +143,24 @@ pub fn sectors_to_bytes(sectors: u64) -> u64 {
 mod tests {
     use super::*;
 
+    fn sample_partition() -> Partition {
+        Partition {
+            name: "sda1".to_owned(),
+            dev_path: PathBuf::from("/dev/sda1"),
+            number: 1,
+            size_bytes: 1024,
+            start_sector: Some(2048),
+            read_only: false,
+            rotational: Some(true),
+            transport: Some(Transport::Sata),
+            holders: Vec::new(),
+            slaves: Vec::new(),
+            by_id: None,
+            partuuid: Some("0123abcd-01".to_owned()),
+            uuid: Some("11111111-2222-3333-4444-555555555555".to_owned()),
+        }
+    }
+
     #[test]
     fn nvme_partitions_keep_controller_namespace() {
         assert_eq!(partition_parent("nvme0n1p2").as_deref(), Some("nvme0n1"));
@@ -139,19 +193,29 @@ mod tests {
     }
 
     #[test]
-    fn stable_id_prefers_partuuid() {
-        let partition = Partition {
-            name: "sda1".to_owned(),
-            dev_path: PathBuf::from("/dev/sda1"),
-            number: 1,
-            size_bytes: 1024,
-            start_sector: Some(2048),
-            partuuid: Some("0123abcd-01".to_owned()),
-            uuid: Some("11111111-2222-3333-4444-555555555555".to_owned()),
-        };
+    fn stable_id_prefers_by_id_then_partuuid() {
+        let partition = sample_partition();
         let id = partition.stable_id().expect("stable id");
         assert_eq!(id.kind(), StableIdKind::PartUuid);
         assert_eq!(id.as_path(), "/dev/disk/by-partuuid/0123abcd-01");
         assert!(partition.is_formatted());
+        assert_eq!(partition.transport_label(), "sata");
+        assert!(!partition.is_in_use_by_dm());
+
+        let mut with_by_id = sample_partition();
+        with_by_id.by_id = Some(StableDeviceId::by_id("ata-demo-part1"));
+        assert_eq!(
+            with_by_id.stable_id().expect("by-id").as_path(),
+            "/dev/disk/by-id/ata-demo-part1"
+        );
+    }
+
+    #[test]
+    fn parent_device_read_only_is_inherited() {
+        let mut partition = sample_partition();
+        partition.read_only = true;
+        assert!(partition.is_read_only());
+        partition.holders.push("dm-0".to_owned());
+        assert!(partition.is_in_use_by_dm());
     }
 }

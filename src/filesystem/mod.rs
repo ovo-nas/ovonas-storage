@@ -8,12 +8,17 @@
 pub mod btrfs;
 pub mod common;
 pub mod ext4;
+pub mod wipe;
 
-pub use btrfs::{BtrfsProfile, BtrfsProfiles};
-pub use common::{
-    CheckMode, CommandSpec, FilesystemKind, FilesystemUsage, is_unstable_device_path,
-    validate_device_argument, validate_mount_argument,
+pub use btrfs::{
+    BtrfsProfile, BtrfsProfiles, BtrfsUsage, CapacityEstimate, estimate_capacity, parse_btrfs_usage,
 };
+pub use common::{
+    CheckMode, CommandSpec, FilesystemKind, FilesystemUsage, df_usage, is_stable_device_spec,
+    is_unstable_device_path, probe, uuid_query, validate_authorization_target,
+    validate_device_argument, validate_mount_argument, validate_mount_source,
+};
+pub use wipe::{WipeLevel, wipe_steps};
 
 use crate::error::{Error, Result};
 

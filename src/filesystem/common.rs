@@ -213,6 +213,81 @@ pub fn is_unstable_device_path(device: &str) -> bool {
     false
 }
 
+/// 是否是稳定的设备规格：`/dev/disk/by-{id,partuuid,uuid}/...`、`/dev/mapper/...`，
+/// 或内核挂载规格 `UUID=` / `PARTUUID=` / `LABEL=`。
+///
+/// `LABEL=` 只用于挂载源（允许），不作为破坏性操作的授权目标——标签可以重复、可以改。
+#[must_use]
+pub fn is_stable_device_spec(value: &str) -> bool {
+    let value = value.trim();
+    for prefix in ["UUID=", "PARTUUID=", "LABEL="] {
+        if let Some(rest) = value.strip_prefix(prefix) {
+            return !rest.trim().is_empty();
+        }
+    }
+    value.starts_with("/dev/disk/by-id/")
+        || value.starts_with("/dev/disk/by-partuuid/")
+        || value.starts_with("/dev/disk/by-uuid/")
+        || value.starts_with("/dev/mapper/")
+}
+
+/// 校验**授权目标**：必须是稳定标识，禁止 `/dev/sdX` / `/dev/nvme0n1` 等内核名（§21.3）。
+///
+/// 构造破坏性命令（`mkfs`、`wipefs`、`btrfs device add/remove`）时必须先经过这里。
+/// Helper 仍然要独立校验一次，不能只相信 Core 传来的字符串。
+pub fn validate_authorization_target(value: &str) -> Result<&str> {
+    let trimmed = validate_device_argument(value)?;
+    if is_unstable_device_path(trimmed) || !is_stable_device_spec(trimmed) {
+        return Err(Error::DeviceNotStable {
+            device: trimmed.to_owned(),
+        });
+    }
+    Ok(trimmed)
+}
+
+/// 校验**挂载源**：允许稳定设备路径与 `UUID=` / `PARTUUID=` / `LABEL=` 规格，
+/// 同样拒绝 `/dev/sdX`（挂错盘的代价同样不可接受）。
+pub fn validate_mount_source(value: &str) -> Result<&str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(Error::InvalidArgument("挂载源为空".to_owned()));
+    }
+    if is_stable_device_spec(trimmed) {
+        if trimmed.starts_with('/') {
+            return validate_device_argument(trimmed);
+        }
+        return Ok(trimmed);
+    }
+    if trimmed.starts_with("/dev/disk/by-label/") {
+        // 标签可以重复，但对**挂载源**来说 by-label 与 LABEL= 等价；
+        // 破坏性操作仍必须走 `validate_authorization_target`（不接受标签）。
+        return validate_device_argument(trimmed);
+    }
+    if trimmed.starts_with('/') {
+        return Err(Error::DeviceNotStable {
+            device: trimmed.to_owned(),
+        });
+    }
+    Err(Error::InvalidArgument(format!(
+        "挂载源必须是稳定标识（UUID= / by-id / mapper），收到：{trimmed}"
+    )))
+}
+
+/// 容量查询：`df` 解析后的统一格式（字节单位，便于比较）。
+///
+/// Btrfs 优先用 `btrfs filesystem usage`（§19-9）；`df` 只作为跨文件系统的兜底。
+pub fn df_usage(target: &str) -> Result<CommandSpec> {
+    let target = if target.starts_with("/dev/") {
+        validate_device_argument(target)?
+    } else {
+        validate_mount_argument(target)?
+    };
+    Ok(CommandSpec::new("df")
+        .arg("-B1")
+        .arg("--output=source,fstype,size,used,avail,target")
+        .arg(target))
+}
+
 /// 校验挂载点参数：绝对路径、无 `..`。
 pub fn validate_mount_argument(path: &str) -> Result<&str> {
     let trimmed = path.trim();
@@ -349,6 +424,29 @@ mod tests {
         assert!(is_unstable_device_path("/dev/sda"));
         assert!(is_unstable_device_path("/dev/nvme0n1"));
         assert!(!is_unstable_device_path("/dev/disk/by-id/ata-demo"));
+    }
+
+    #[test]
+    fn authorization_targets_must_be_stable() {
+        assert!(validate_authorization_target("/dev/disk/by-id/ata-demo").is_ok());
+        assert!(validate_authorization_target("/dev/disk/by-uuid/1111").is_ok());
+        assert!(validate_authorization_target("/dev/mapper/vg-root").is_ok());
+        assert!(validate_authorization_target("/dev/sda").is_err());
+        assert!(validate_authorization_target("/dev/sda1").is_err());
+        assert!(validate_authorization_target("/dev/nvme0n1").is_err());
+        assert!(validate_authorization_target("UUID=1111").is_err());
+        assert!(validate_authorization_target("/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn mount_sources_accept_uuid_but_not_kernel_names() {
+        assert!(validate_mount_source("UUID=1111").is_ok());
+        assert!(validate_mount_source("PARTUUID=abcd").is_ok());
+        assert!(validate_mount_source("LABEL=data").is_ok());
+        assert!(validate_mount_source("/dev/disk/by-id/ata-demo").is_ok());
+        assert!(validate_mount_source("/dev/sdb1").is_err());
+        assert!(validate_mount_source("sdb1").is_err());
+        assert!(!is_stable_device_spec("/dev/sdb1"));
     }
 
     #[test]
