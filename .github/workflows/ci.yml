@@ -27,6 +27,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: ovonas-storage
+      - name: 检出 ovonas-common
+        uses: actions/checkout@v4
+        with:
+          repository: ovo-nas/ovonas-common
+          path: ovonas-common
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ovonas-storage
