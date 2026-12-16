@@ -543,6 +543,54 @@ impl WipePlan {
     }
 }
 
+/// 从零创建 GPT 分区表 + 单个 Linux 数据分区的计划。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PartitionPlan {
+    pub device: StableDeviceId,
+    pub steps: Vec<CommandSpec>,
+    pub plan_json: Value,
+}
+
+impl PartitionPlan {
+    /// 整盘创建 GPT 单分区；`sfdisk` 脚本经 stdin 发送，不经过 shell。
+    pub fn new(device: StableDeviceId) -> Result<Self> {
+        validate_stable_devices(std::slice::from_ref(&device))?;
+        let path = device.as_path();
+        let step = CommandSpec::new("sfdisk")
+            .arg("--wipe")
+            .arg("always")
+            .arg("--wipe-partitions")
+            .arg("always")
+            .arg(&path)
+            .with_stdin("label: gpt\n, , L\n");
+        let steps = vec![step];
+        let plan_json = build_plan_json(
+            [
+                ("kind".to_owned(), json!("partition_disk")),
+                ("device".to_owned(), json!(path)),
+            ]
+            .into_iter()
+            .collect(),
+            &steps,
+        );
+        Ok(Self {
+            device,
+            steps,
+            plan_json,
+        })
+    }
+
+    #[must_use]
+    pub fn authorization_target(&self) -> String {
+        self.device.as_path()
+    }
+
+    #[must_use]
+    pub fn digest(&self, op: OperationKind) -> String {
+        operation_digest(op, &self.authorization_target(), &self.plan_json)
+    }
+}
+
 /// 计划名称约束：与 [`Pool::validate`] 保持一致。
 fn validate_plan_name(name: &str) -> Result<()> {
     if name.is_empty() {
@@ -791,8 +839,8 @@ mod tests {
         let full = WipePlan::new(vec![id("a"), id("b")], WipeLevel::FullZero).expect("plan");
         assert_eq!(full.steps.len(), 4);
         assert!(full.is_high_risk());
-        assert_eq!(full.steps[1].program, "dd");
-        assert_eq!(full.steps[3].program, "dd");
+        assert_eq!(full.steps[1].program, "ovonas-zerofill");
+        assert_eq!(full.steps[3].program, "ovonas-zerofill");
     }
 
     #[test]

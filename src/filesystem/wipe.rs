@@ -61,17 +61,13 @@ pub fn wipefs(device: &str) -> Result<CommandSpec> {
     Ok(CommandSpec::new("wipefs").arg("-a").arg(device))
 }
 
-/// 整盘写零：`dd if=/dev/zero of=<device> bs=4M status=progress conv=fsync`。
+/// 整盘写零：内部伪命令 `ovonas-zerofill <device>`。
 ///
-/// `conv=fsync` 保证结束时数据落盘；`status=progress` 便于 Task Manager 解析进度。
+/// 不调用外部 `dd`（白名单里也不存在 `dd`）；Helper 执行器用 Rust 直接打开块设备
+/// 写零并 `fsync`，因此不需要把"任意块设备写"暴露成外部程序命令。
 pub fn zero(device: &str) -> Result<CommandSpec> {
     let device = validate_authorization_target(device)?;
-    Ok(CommandSpec::new("dd")
-        .arg("if=/dev/zero")
-        .arg(format!("of={device}"))
-        .arg("bs=4M")
-        .arg("status=progress")
-        .arg("conv=fsync"))
+    Ok(CommandSpec::new("ovonas-zerofill").arg(device))
 }
 
 /// 构造某一级别的完整清空步骤。
@@ -107,7 +103,7 @@ mod tests {
         assert_eq!(steps[0].program, "wipefs");
         assert_eq!(
             steps[1].to_display(),
-            "dd if=/dev/zero of=/dev/disk/by-id/ata-demo bs=4M status=progress conv=fsync"
+            "ovonas-zerofill /dev/disk/by-id/ata-demo"
         );
         assert!(WipeLevel::FullZero.is_high_risk());
     }

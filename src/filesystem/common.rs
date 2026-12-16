@@ -87,6 +87,9 @@ pub enum CheckMode {
 pub struct CommandSpec {
     pub program: String,
     pub args: Vec<String>,
+    /// 可选 stdin 内容（例如 `sfdisk` 的分区表脚本）；默认 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin: Option<String>,
 }
 
 impl CommandSpec {
@@ -95,12 +98,20 @@ impl CommandSpec {
         Self {
             program: program.into(),
             args: Vec::new(),
+            stdin: None,
         }
     }
 
     #[must_use]
     pub fn arg(mut self, arg: impl Into<String>) -> Self {
         self.args.push(arg.into());
+        self
+    }
+
+    /// 附带写入标准输入的内容（由执行器用 `run_with_stdin` 发送）。
+    #[must_use]
+    pub fn with_stdin(mut self, input: impl Into<String>) -> Self {
+        self.stdin = Some(input.into());
         self
     }
 
