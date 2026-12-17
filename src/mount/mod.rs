@@ -190,16 +190,32 @@ pub fn read_mountinfo_annotated(host: &dyn HostFs) -> Result<Vec<MountEntry>> {
 #[must_use]
 pub fn uuid_by_kernel_name(host: &dyn HostFs) -> BTreeMap<String, String> {
     let mut index = BTreeMap::new();
-    let Ok(names) = host.list(DEV_DISK_BY_UUID) else {
-        return index;
-    };
-    for uuid in names {
-        let Ok(target) = host.read_link(&format!("{DEV_DISK_BY_UUID}/{uuid}")) else {
-            continue;
-        };
-        if let Some(name) = target.file_name().and_then(|name| name.to_str()) {
-            if !name.is_empty() {
-                index.entry(name.to_owned()).or_insert(uuid);
+    if let Ok(names) = host.list(DEV_DISK_BY_UUID) {
+        for uuid in names {
+            let Ok(target) = host.read_link(&format!("{DEV_DISK_BY_UUID}/{uuid}")) else {
+                continue;
+            };
+            if let Some(name) = target.file_name().and_then(|name| name.to_str()) {
+                if !name.is_empty() {
+                    index.entry(name.to_owned()).or_insert(uuid);
+                }
+            }
+        }
+    }
+    // Btrfs 多设备文件系统在 /dev/disk/by-uuid 下通常只给其中一个成员建链接；
+    // 其余成员在 /sys/fs/btrfs/<uuid>/devices/<kernel-name> 里登记同一个 UUID。
+    if let Ok(fs_uuids) = host.list("/sys/fs/btrfs") {
+        for uuid in fs_uuids {
+            if uuid.is_empty() {
+                continue;
+            }
+            let Ok(devices) = host.list(&format!("/sys/fs/btrfs/{uuid}/devices")) else {
+                continue;
+            };
+            for device in devices {
+                if !device.is_empty() {
+                    index.entry(device).or_insert_with(|| uuid.clone());
+                }
             }
         }
     }
