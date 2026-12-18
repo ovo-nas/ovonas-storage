@@ -11,7 +11,7 @@ Core / Helper / CLI 只把它当作数据与命令构造库；真正的执行与
 - **UUID 映射**：`/dev/disk/by-uuid` 反查，并补充 `/sys/fs/btrfs/<uuid>/devices/*`，修复 Btrfs 多设备只有单个成员出现在 by-uuid 时的挂载校验问题。
 - **文件系统**：ext4 / Btrfs 的创建、检查、scrub、容量、wipefs、完全清零；Btrfs Data/Metadata profile 独立校验；RAID5/6 禁用。
 - **挂载**：解析 `/proc/self/mountinfo` 与 `/etc/fstab`；构造 `mount`/`umount`；拒绝 `/dev/sdX`。
-- **操作计划**：`CreatePoolPlan` / `ImportPoolPlan` / `DestroyPoolPlan` / `UnmountPlan` / `WipePlan` / `PartitionPlan`；计划 JSON 规范化后可直接计算 `operation_digest`。
+- **操作计划**：`CreatePoolPlan` / `ImportPoolPlan` / `DestroyPoolPlan` / `UnmountPlan` / `WipePlan` / `PartitionPlan`；Btrfs `device_add`/`device_remove` 命令构造；计划 JSON 规范化后可直接计算 `operation_digest`。
 - **系统盘保护**：根/boot/efi/swap、内核 `root=`/`rootfstype=`、fstab、LVM/LUKS/DM `slaves`/`holders` 依赖链；只判定，Helper 执行前会独立重扫复检。
 
 ## 构建
